@@ -5,7 +5,7 @@
 #include <deque>
 #include <vector>
 
-#include <Preferences.h>
+#include <cstring>
 
 #include <BLEDevice.h>
 #include <BLEServer.h>
@@ -17,14 +17,10 @@ extern "C" {
 #include "filter.h"
 #include "spectrum.h"
 }
+#include "a2dp_sink.hpp"
 #include "device_options_ble.hpp"
 #include "led_strip_encoder.h"
 #include "rgb_channel_switcher.hpp"
-
-#include "esp_bt.h"
-#include "esp_bt_main.h"
-#include "esp_a2dp_api.h"
-#include "esp_gap_bt_api.h"
 
 #include "driver/rmt_tx.h"
 
@@ -49,9 +45,19 @@ extern "C" {
 #define RMTCFG_SERVICE_UUID     "a45cde56-5c15-4fae-82cb-a3e1aece4f8b"
 
 #define BT_AV_TAG           "BT_AV"
-#define APP_DELAY_VALUE                   50  // 5ms
 
 #define count_of(X)     (sizeof(X)/sizeof(X[0]))
+
+// Keep stream metadata and queued PCM associated across Bluetooth tasks.
+struct AudioStream {
+  uint32_t generation = 0;
+  A2DPSink::AudioFormat format{};
+  bool connected = false;
+  bool suspended = false;
+};
+
+static portMUX_TYPE audio_mux = portMUX_INITIALIZER_UNLOCKED;
+static AudioStream audio_stream;
 
 // ----------------------------------------------------------
 //                    device configuration
@@ -128,9 +134,8 @@ static void frequencies_data_init(size_t sample_rate)
 // ----------------------------------------------------------
 
 static RingbufHandle_t raw_audio_buffer;
+static A2DPSink audio_sink;
 static TaskHandle_t led_blink_task;
-
-Preferences prefs;
 
 ChannelSwitcher rmt_rgb_ch_swither;
 
@@ -175,38 +180,6 @@ static void stop_led_blinking()
   }
   digitalWrite(INDICATOR_LED_PIN, HIGH);
 }
-
-// ----------------------------------------------------------
-//                 BT load/save last address
-// ----------------------------------------------------------
-static bool read_bt_peer_addr(uint8_t* bt_addr)
-{
-  size_t rbytes = 0;
-  prefs.begin("device", true);
-  rbytes = prefs.getBytes("last_dev", bt_addr, ESP_BD_ADDR_LEN);
-  prefs.end();
-  return rbytes == ESP_BD_ADDR_LEN;
-}
-
-static bool save_bt_peer_addr(const uint8_t* bt_addr)
-{
-  size_t wbytes = 0;
-  prefs.begin("device", false);
-  wbytes = prefs.putBytes("last_dev", bt_addr, ESP_BD_ADDR_LEN);
-  prefs.end();
-  return wbytes == ESP_BD_ADDR_LEN;
-}
-
-static void maybe_save_bt_peer_addr(const uint8_t* bt_addr)
-{
-  uint8_t last_addr[ESP_BD_ADDR_LEN];
-  bool has_last_address = read_bt_peer_addr(last_addr);
-  bool last_is_the_same = has_last_address && memcmp(last_addr, bt_addr, ESP_BD_ADDR_LEN) == 0;
-  if (!has_last_address || !last_is_the_same) {
-    save_bt_peer_addr(bt_addr);
-  }
-}
-// ----------------------------------------------------------
 
 // ----------------------------------------------------------
 //                        PWM RGB out
@@ -320,225 +293,68 @@ static void spectrum_rgb_out(const float* spectrum)
 }
 // ----------------------------------------------------------
 
-// ----------------------------------------------------------
-//                  ESP32 BT stack callbacks
-// ----------------------------------------------------------
-static void bt_app_gap_cb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t* param)
+static AudioStream audio_snapshot()
 {
-  switch (event) {
-    /* when authentication completed, this event comes */
-    case ESP_BT_GAP_AUTH_CMPL_EVT: {
-      if (param->auth_cmpl.stat == ESP_BT_STATUS_SUCCESS) {
-        ESP_LOGI(BT_AV_TAG, "authentication success: %s", param->auth_cmpl.device_name);
-        ESP_LOG_BUFFER_HEX(BT_AV_TAG, param->auth_cmpl.bda, ESP_BD_ADDR_LEN);
-      } else {
-        ESP_LOGE(BT_AV_TAG, "authentication failed, status: %d", param->auth_cmpl.stat);
-      }
-      ESP_LOGI(BT_AV_TAG, "link key type of current link is: %d", param->auth_cmpl.lk_type);
-      break;
-    }
+  portENTER_CRITICAL(&audio_mux);
+  const auto stream = audio_stream;
+  portEXIT_CRITICAL(&audio_mux);
+  return stream;
+}
 
-    /* when Security Simple Pairing user confirmation requested, this event comes */
-    case ESP_BT_GAP_CFM_REQ_EVT:
-      ESP_LOGI(BT_AV_TAG, "ESP_BT_GAP_CFM_REQ_EVT Please compare the numeric value: %06" PRIu32, param->cfm_req.num_val);
-      esp_bt_gap_ssp_confirm_reply(param->cfm_req.bda, true);
-      break;
-    /* when Security Simple Pairing passkey notified, this event comes */
-    case ESP_BT_GAP_KEY_NOTIF_EVT:
-      ESP_LOGI(BT_AV_TAG, "ESP_BT_GAP_KEY_NOTIF_EVT passkey: %06" PRIu32, param->key_notif.passkey);
-      break;
-    /* when Security Simple Pairing passkey requested, this event comes */
-    case ESP_BT_GAP_KEY_REQ_EVT:
-      ESP_LOGI(BT_AV_TAG, "ESP_BT_GAP_KEY_REQ_EVT Please enter passkey!");
-      break;
+static void update_audio_stream(auto update)
+{
+  portENTER_CRITICAL(&audio_mux);
+  update(audio_stream);
+  ++audio_stream.generation;
+  portEXIT_CRITICAL(&audio_mux);
+}
 
-    /* when GAP mode changed, this event comes */
-    case ESP_BT_GAP_MODE_CHG_EVT:
-      ESP_LOGI(BT_AV_TAG, "ESP_BT_GAP_MODE_CHG_EVT mode: %d, interval: %.2f ms",
-               param->mode_chg.mode, param->mode_chg.interval * 0.625);
-      break;
-    /* others */
-    default: {
-      ESP_LOGI(BT_AV_TAG, "event: %d", event);
-      break;
-    }
+static void queue_pcm(const uint8_t* data, uint32_t length)
+{
+  const auto stream = audio_snapshot();
+  if (!stream.connected || stream.suspended || !stream.format.channels) return;
+
+  const size_t frame_size = stream.format.channels * sizeof(int16_t);
+  size_t remaining = length - length % frame_size;
+  while (remaining) {
+    // No-split ring items have a size limit smaller than the ring itself.
+    const size_t chunk = std::min(remaining, size_t{2048});
+    void* item = nullptr;
+    if (xRingbufferSendAcquire(raw_audio_buffer, &item, sizeof(stream.generation) + chunk, 0) != pdTRUE)
+      return;
+    auto* bytes = static_cast<uint8_t*>(item);
+    memcpy(bytes, &stream.generation, sizeof(stream.generation));
+    memcpy(bytes + sizeof(stream.generation), data, chunk);
+    xRingbufferSendComplete(raw_audio_buffer, item);
+    data += chunk;
+    remaining -= chunk;
   }
 }
 
-static void handle_a2d_connection_state(const esp_a2d_cb_param_t* param)
+static void start_audio()
 {
-  switch (param->conn_stat.state) {
-    case ESP_A2D_CONNECTION_STATE_DISCONNECTED:
-      esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_GENERAL_DISCOVERABLE);
-      stop_led_blinking();
-      pwm_rgb_set(0, 0, 0);
-      rmt_rgb_clear();
-      break;
-    case ESP_A2D_CONNECTION_STATE_CONNECTED:
-      esp_bt_gap_set_scan_mode(ESP_BT_NON_CONNECTABLE, ESP_BT_NON_DISCOVERABLE);
-      start_led_blinking();
-      maybe_save_bt_peer_addr(param->conn_stat.remote_bda);
-      rmt_rgb_clear();
-      break;
-  }
-}
-
-static void handle_a2d_audio_state(const esp_a2d_cb_param_t* param)
-{
-  switch (param->audio_stat.state) {
-    case ESP_A2D_AUDIO_STATE_SUSPEND:
-      pwm_rgb_set(0, 0, 0);
-      rmt_rgb_clear();
-      break;
-  }
-}
-
-static void handle_a2d_audio_cfg(const esp_a2d_cb_param_t* param)
-{
-  const esp_a2d_mcc_t* p_mcc = &param->audio_cfg.mcc;
-  ESP_LOGI(BT_AV_TAG, "A2DP audio stream configuration, codec type: %d", p_mcc->type);
-  /* for now only SBC stream is supported */
-  if (p_mcc->type == ESP_A2D_MCT_SBC) {
-    int sample_rate = 16000;
-    int ch_count = 2;
-    if (p_mcc->cie.sbc_info.samp_freq & ESP_A2D_SBC_CIE_SF_32K) {
-      sample_rate = 32000;
-    } else if (p_mcc->cie.sbc_info.samp_freq & ESP_A2D_SBC_CIE_SF_44K) {
-      sample_rate = 44100;
-    } else if (p_mcc->cie.sbc_info.samp_freq & ESP_A2D_SBC_CIE_SF_48K) {
-      sample_rate = 48000;
-    }
-
-    if (p_mcc->cie.sbc_info.ch_mode & ESP_A2D_SBC_CIE_CH_MODE_MONO) {
-      ch_count = 1;
-    }
-
-    ESP_LOGI(BT_AV_TAG, "Configure audio player: 0x%x-0x%x-0x%x-0x%x-0x%x-%d-%d",
-             p_mcc->cie.sbc_info.samp_freq,
-             p_mcc->cie.sbc_info.ch_mode,
-             p_mcc->cie.sbc_info.block_len,
-             p_mcc->cie.sbc_info.num_subbands,
-             p_mcc->cie.sbc_info.alloc_mthd,
-             p_mcc->cie.sbc_info.min_bitpool,
-             p_mcc->cie.sbc_info.max_bitpool);
-    ESP_LOGI(BT_AV_TAG, "Audio player configured, sample rate: %d", sample_rate);
-
-    frequencies_data_init(sample_rate);
-  }
-}
-
-static void bt_app_a2d_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t* param)
-{
-  ESP_LOGD(BT_AV_TAG, "%s event: %d", __func__, event);
-
-  switch (event) {
-    /* when connection state changed, this event comes */
-    case ESP_A2D_CONNECTION_STATE_EVT:
-      ESP_LOGI(BT_AV_TAG, "ESP_A2D_CONNECTION_STATE_EVT: %d", param->conn_stat.state);
-      handle_a2d_connection_state(param);
-      break;
-    /* when audio stream transmission state changed, this event comes */
-    case ESP_A2D_AUDIO_STATE_EVT:
-      ESP_LOGI(BT_AV_TAG, "ESP_A2D_AUDIO_STATE_EVT: %d", param->audio_stat.state);
-      handle_a2d_audio_state(param);
-      break;
-    /* when audio codec is configured, this event comes */
-    case ESP_A2D_AUDIO_CFG_EVT:
-      ESP_LOGI(BT_AV_TAG, "ESP_A2D_AUDIO_CFG_EVT");
-      handle_a2d_audio_cfg(param);
-      break;
-    /* when a2dp init or deinit completed, this event comes */
-    case ESP_A2D_PROF_STATE_EVT: {
-      if (ESP_A2D_INIT_SUCCESS == param->a2d_prof_stat.init_state) {
-        ESP_LOGI(BT_AV_TAG, "A2DP PROF STATE: Init Complete");
-      } else {
-        ESP_LOGI(BT_AV_TAG, "A2DP PROF STATE: Deinit Complete");
-      }
-      break;
-    }
-    /* When protocol service capabilities configured, this event comes */
-    case ESP_A2D_SNK_PSC_CFG_EVT: {
-      ESP_LOGI(BT_AV_TAG, "protocol service capabilities configured: 0x%x ", param->a2d_psc_cfg_stat.psc_mask);
-      if (param->a2d_psc_cfg_stat.psc_mask & ESP_A2D_PSC_DELAY_RPT) {
-        ESP_LOGI(BT_AV_TAG, "Peer device support delay reporting");
-      } else {
-        ESP_LOGI(BT_AV_TAG, "Peer device unsupported delay reporting");
-      }
-      break;
-    }
-    /* when set delay value completed, this event comes */
-    case ESP_A2D_SNK_SET_DELAY_VALUE_EVT: {
-      if (ESP_A2D_SET_INVALID_PARAMS == param->a2d_set_delay_value_stat.set_state) {
-        ESP_LOGI(BT_AV_TAG, "Set delay report value: fail");
-      } else {
-        ESP_LOGI(BT_AV_TAG, "Set delay report value: success, delay_value: %u * 1/10 ms", param->a2d_set_delay_value_stat.delay_value);
-      }
-      break;
-    }
-    /* when get delay value completed, this event comes */
-    case ESP_A2D_SNK_GET_DELAY_VALUE_EVT: {
-      ESP_LOGI(BT_AV_TAG, "Get delay report value: delay_value: %u * 1/10 ms", param->a2d_get_delay_value_stat.delay_value);
-      /* Default delay value plus delay caused by application layer */
-      esp_a2d_sink_set_delay_value(param->a2d_get_delay_value_stat.delay_value + APP_DELAY_VALUE);
-      break;
-    }
-    /* others */
-    default:
-      ESP_LOGW(BT_AV_TAG, "%s unhandled event: %d", __func__, event);
-      break;
-  }
-}
-
-static void bt_app_a2d_data_cb(const uint8_t* data, uint32_t len)
-{
-  BaseType_t high_prio_task_woken = pdFALSE;
-  xRingbufferSendFromISR(raw_audio_buffer, data, len, &high_prio_task_woken);
-}
-// ----------------------------------------------------------
-
-// ----------------------------------------------------------
-//        application-specific functions (main logic)
-// ----------------------------------------------------------
-static void bt_audio_sink_init(const char* dev_name)
-{
-  btStart();
-
-  esp_bluedroid_init();
-  esp_bluedroid_enable();
-
-  /* set default parameters for Secure Simple Pairing */
-  esp_bt_sp_param_t param_type = ESP_BT_SP_IOCAP_MODE;
-  esp_bt_io_cap_t iocap = ESP_BT_IO_CAP_NONE;
-  esp_bt_gap_set_security_param(param_type, &iocap, sizeof(uint8_t));
-
-  /* set default parameters for Legacy Pairing (use fixed pin code 0000) */
-  esp_bt_pin_type_t pin_type = ESP_BT_PIN_TYPE_FIXED;
-  esp_bt_pin_code_t pin_code;
-  pin_code[0] = '0';
-  pin_code[1] = '0';
-  pin_code[2] = '0';
-  pin_code[3] = '0';
-  esp_bt_gap_set_pin(pin_type, 4, pin_code);
-
-  esp_bt_gap_set_device_name(dev_name);
-  esp_bt_gap_register_callback(bt_app_gap_cb);
-
-  esp_a2d_register_callback(&bt_app_a2d_cb);
-  esp_a2d_sink_init();
-  esp_a2d_sink_register_data_callback(bt_app_a2d_data_cb);
-
-  esp_a2d_sink_get_delay_value();
-  esp_bt_gap_get_device_name();
-
-  esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_GENERAL_DISCOVERABLE);
-}
-
-static void reconnect_to_last_device()
-{
-  uint8_t last_addr[ESP_BD_ADDR_LEN];
-  if (read_bt_peer_addr(last_addr)) {
-    esp_a2d_sink_connect(last_addr);
-  }
+  audio_sink.onConnect([](const A2DPSink::PeerAddress&) {
+    update_audio_stream([](AudioStream& stream) { stream.connected = true; });
+  });
+  audio_sink.onDisconnect([](const A2DPSink::PeerAddress&) {
+    update_audio_stream([](AudioStream& stream) {
+      stream.connected = false;
+      stream.suspended = false;
+      stream.format = {};
+    });
+  });
+  audio_sink.onAudioReady([](const A2DPSink::AudioFormat& format) {
+    update_audio_stream([&](AudioStream& stream) { stream.format = format; });
+  });
+  audio_sink.onAudioState([](A2DPSink::AudioState state) {
+    update_audio_stream([state](AudioStream& stream) {
+      stream.suspended = state == A2DPSink::AudioState::Suspended;
+    });
+  });
+  audio_sink.onData(queue_pcm);
+  const auto status = audio_sink.begin(device_name.c_str(), {.autoConnectLastPeer = true});
+  if (status != ESP_OK)
+    ESP_LOGE(BT_AV_TAG, "Classic audio startup failed: %s", esp_err_to_name(status));
 }
 
 class MyServerCallbacks: public BLEServerCallbacks
@@ -594,7 +410,7 @@ static void ble_server_init(const char* dev_name)
 void setup()
 {
   // use double buffering: 2 buffers x 2 16bit channels
-  raw_audio_buffer = xRingbufferCreate(2*2*SAMPLES_COUNT*sizeof(int16_t), RINGBUF_TYPE_BYTEBUF);
+  raw_audio_buffer = xRingbufferCreate(2*2*SAMPLES_COUNT*sizeof(int16_t), RINGBUF_TYPE_NOSPLIT);
 
   load_values_from_config();
 
@@ -604,34 +420,65 @@ void setup()
   pinMode(INDICATOR_LED_PIN, OUTPUT);
   digitalWrite(INDICATOR_LED_PIN, HIGH);
 
-  bt_audio_sink_init(device_name.c_str());
+  if (raw_audio_buffer)
+    start_audio();
+  else
+    ESP_LOGE(BT_AV_TAG, "Cannot allocate PCM buffer");
   ble_server_init(device_name.c_str());
-  reconnect_to_last_device();
 }
 
 static int16_t input_buffer[2*SAMPLES_COUNT];   // 2 channels
 
 void loop()
 {
-  size_t bytes_left = sizeof(input_buffer);
-  size_t dst_offset = 0;
+  static AudioStream applied;
+  static size_t frames = 0;
 
-  while (bytes_left > 0) {
-    size_t bytes_read = 0;
-    void* buffer = xRingbufferReceiveUpTo(raw_audio_buffer, &bytes_read, pdMS_TO_TICKS(10), bytes_left);
-    if (buffer && bytes_read > 0) {
-      bytes_left -= bytes_read;
-      memcpy((uint8_t*)input_buffer + dst_offset, buffer, bytes_read);
-      dst_offset += bytes_read;
-      vRingbufferReturnItem(raw_audio_buffer, buffer);
+  const auto stream = audio_snapshot();
+  if (applied.generation != stream.generation) {
+    frames = 0;
+    if (stream.connected != applied.connected) {
+      if (stream.connected)
+        start_led_blinking();
+      else
+        stop_led_blinking();
+    }
+    pwm_rgb_set(0, 0, 0);
+    rmt_rgb_clear();
+    if (stream.format.sampleRate && stream.format.sampleRate != applied.format.sampleRate)
+      frequencies_data_init(stream.format.sampleRate);
+    applied = stream;
+  }
+
+  if (!raw_audio_buffer) {
+    delay(10);
+    return;
+  }
+
+  size_t size = 0;
+  auto* item = static_cast<uint8_t*>(xRingbufferReceive(raw_audio_buffer, &size, pdMS_TO_TICKS(10)));
+  if (!item) return;
+
+  uint32_t generation;
+  memcpy(&generation, item, sizeof(generation));
+  if (generation == stream.generation && stream.connected && !stream.suspended && stream.format.channels) {
+    const size_t frame_size = stream.format.channels * sizeof(int16_t);
+    for (size_t offset = sizeof(generation); offset + frame_size <= size; offset += frame_size) {
+      memcpy(input_buffer + 2 * frames, item + offset, frame_size);
+      if (stream.format.channels == 1)
+        input_buffer[2 * frames + 1] = input_buffer[2 * frames];
+
+      if (++frames != SAMPLES_COUNT) continue;
+      frames = 0;
+      if (audio_snapshot().generation != generation) break;
+
+      analyze_input(&acfg, input_buffer, fft_io_buffer);
+      for (int i = 0; i < FFT_SIZE; i++)
+        fft_io_buffer[2*i + 1] *= 2 * log_log_f_ks[i];
+
+      if (audio_snapshot().generation != generation) break;
+      spectrum_rgb_out(fft_io_buffer);
     }
   }
-
-  analyze_input(&acfg, input_buffer, fft_io_buffer);
-
-  for (int i = 0; i < FFT_SIZE; i++) {
-    fft_io_buffer[2*i + 1] *= 2 * log_log_f_ks[i];
-  }
-
-  spectrum_rgb_out(fft_io_buffer);
+  vRingbufferReturnItem(raw_audio_buffer, item);
 }
