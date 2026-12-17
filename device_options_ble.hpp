@@ -3,18 +3,16 @@
 
 #pragma once
 
-#include <BLECharacteristic.h>
-#include <BLEDescriptor.h>
-#include <BLEService.h>
+#include <BLE.h>
 
 #include <Preferences.h>
 
 void load_values_from_config();
 
-void ble_add_device_characteristics(BLEService* service);
-void ble_add_filter_characteristics(BLEService* service);
-void ble_add_pwmcfg_characteristics(BLEService* service);
-void ble_add_rmtcfg_characteristics(BLEService* service);
+bool ble_add_device_characteristics(BLEService& service);
+bool ble_add_filter_characteristics(BLEService& service);
+bool ble_add_pwmcfg_characteristics(BLEService& service);
+bool ble_add_rmtcfg_characteristics(BLEService& service);
 
 
 template<typename T>
@@ -124,128 +122,88 @@ template<typename T>
 struct ValueFormat {
   uint8_t format;
   int8_t exponent;
-  void(*to_ble)(const T& val, BLECharacteristic* c);
-  void(*from_ble)(BLECharacteristic* c, T& val);
+  void(*to_ble)(const T& val, BLECharacteristic& c);
+  bool(*from_ble)(BLECharacteristic& c, T& val);
 };
 
+bool ble_characteristic_add_format(BLECharacteristic& c, uint8_t fmt, int8_t exp);
+bool ble_characteristic_add_description(BLECharacteristic& c, const char* desc);
 
 template<typename T>
-class DynamicValueBinder : public BLECharacteristicCallbacks
+BLECharacteristic ble_add_value_impl(
+  BLEService& service,
+  BLEProperty props,
+  BLEPermission perms,
+  const char* uuid,
+  const ValueFormat<T>& format,
+  const char* description
+)
 {
-public:
-  using getter_type = std::function<T()>;
-
-  DynamicValueBinder(getter_type getter, const ValueFormat<T>& format) noexcept
-    : _getter(std::move(getter)), _format(format)
-  {}
-
-  void onRead(BLECharacteristic* c) override { _format.to_ble(_getter(), c); }
-
-private:
-  getter_type _getter;
-  const ValueFormat<T>& _format;
-};
-
-
-template<typename T>
-class ValueBinder : public BLECharacteristicCallbacks
-{
-public:
-  ValueBinder(Value<T>& val, const ValueFormat<T>& fmt) noexcept
-    : _val(val), _fmt(fmt)
-  {}
-
-  void onRead(BLECharacteristic* c) override
-  {
-    _fmt.to_ble(_val.get(), c);
+  auto c = service.createCharacteristic(BLEUUID(uuid), props, perms);
+  if (!c) {
+    log_e("BLE createCharacteristic failed for %s", uuid);
+    return {};
   }
-
-  void onWrite(BLECharacteristic* c) override
-  {
-    T v{};
-    _fmt.from_ble(c, v);
-    _val.set(std::move(v));
+  if (!ble_characteristic_add_format(c, format.format, format.exponent)) {
+    log_e("BLE createDescriptor (0x2904) failed for %s", uuid);
+    return {};
   }
-
-private:
-  Value<T>& _val;
-  const ValueFormat<T>& _fmt;
-};
-
-
-void ble_characteristic_add_format(BLECharacteristic* c, uint8_t fmt, int8_t exp);
-void ble_characteristic_add_description(BLECharacteristic* c, const char* desc);
-
-template<typename T>
-void ble_characteristic_add_value_range(BLECharacteristic* c, T vmin, T vmax)
-{
-  T data[] = {vmin, vmax};
-  auto desc = new BLEDescriptor(BLEUUID(static_cast<uint16_t>(0x2906)));
-  desc->setValue(reinterpret_cast<uint8_t*>(data), sizeof(data));
-  c->addDescriptor(desc);
+  if (!ble_characteristic_add_description(c, description)) {
+    log_e("BLE createDescriptor (0x2901) failed for %s", uuid);
+    return {};
+  }
+  return c;
 }
 
 template<typename T>
-void ble_characteristic_bind_value(BLECharacteristic* c, Value<T>& val, const ValueFormat<T>& fmt)
-{
-  c->setCallbacks(new ValueBinder<T>(val, fmt));
-}
-
-
-template<typename T>
-void ble_add_value_impl(
-  BLEService* service,
-  Value<T>& value,
-  uint32_t props,
+bool ble_add_ro_value(
+  BLEService& service,
+  std::function<T()> getter,
   const char* uuid,
   const ValueFormat<T>& format,
   const char* description
 )
 {
-  auto characteristic = service->createCharacteristic(uuid, props);
-  ble_characteristic_bind_value(characteristic, value, format);
-  ble_characteristic_add_format(characteristic, format.format, format.exponent);
-  ble_characteristic_add_description(characteristic, description);
+  auto c = ble_add_value_impl(service, BLEProperty::Read, BLEPermission::ReadOpen,
+                              uuid, format, description);
+  if (!c) return false;
+  c.onRead([getter = std::move(getter), format](BLECharacteristic& chr, const BLEConnInfo&) {
+    format.to_ble(getter(), chr);
+  });
+  return true;
 }
 
 template<typename T>
-void ble_add_ro_value(
-  BLEService* service,
-  typename DynamicValueBinder<T>::getter_type getter,
-  const char* uuid,
-  const ValueFormat<T>& format,
-  const char* description
-)
-{
-  constexpr auto props = BLECharacteristic::PROPERTY_READ;
-  auto c = service->createCharacteristic(uuid, props);
-  ble_characteristic_add_format(c, format.format, format.exponent);
-  ble_characteristic_add_description(c, description);
-  c->setCallbacks(new DynamicValueBinder<T>(std::move(getter), format));
-}
-
-template<typename T>
-void ble_add_ro_value(
-  BLEService* service,
+bool ble_add_ro_value(
+  BLEService& service,
   Value<T>& value,
   const char* uuid,
   const ValueFormat<T>& format,
   const char* description
 )
 {
-  constexpr auto props = BLECharacteristic::PROPERTY_READ;
-  ble_add_value_impl(service, value, props, uuid, format, description);
+  return ble_add_ro_value<T>(service, [&value] { return value.get(); }, uuid, format, description);
 }
 
 template<typename T>
-void ble_add_rw_value(
-  BLEService* service,
+bool ble_add_rw_value(
+  BLEService& service,
   Value<T>& value,
   const char* uuid,
   const ValueFormat<T>& format,
   const char* description
 )
 {
-  constexpr auto props = BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE;
-  ble_add_value_impl(service, value, props, uuid, format, description);
+  auto c = ble_add_value_impl(service, BLEProperty::Read | BLEProperty::Write,
+                              BLEPermission::ReadWriteOpen, uuid, format, description);
+  if (!c) return false;
+  c.onRead([&value, format](BLECharacteristic& chr, const BLEConnInfo&) {
+    format.to_ble(value.get(), chr);
+  });
+  c.onWrite([&value, format](BLECharacteristic& chr, const BLEConnInfo&) {
+    T decoded{};
+    if (format.from_ble(chr, decoded))
+      value.set(std::move(decoded));
+  });
+  return true;
 }

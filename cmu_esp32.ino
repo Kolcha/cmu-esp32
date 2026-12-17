@@ -2,13 +2,13 @@
 // SPDX-License-Identifier: MIT
 
 #include <algorithm>
+#include <atomic>
 #include <deque>
 #include <vector>
 
 #include <cstring>
 
-#include <BLEDevice.h>
-#include <BLEServer.h>
+#include <BLE.h>
 
 extern "C" {
 #include "device_options.h"
@@ -135,6 +135,7 @@ static void frequencies_data_init(size_t sample_rate)
 
 static RingbufHandle_t raw_audio_buffer;
 static A2DPSink audio_sink;
+static std::atomic<bool> ble_advertising_restart_requested{false};
 static TaskHandle_t led_blink_task;
 
 ChannelSwitcher rmt_rgb_ch_swither;
@@ -201,10 +202,15 @@ static void pwm_rgb_init()
 
 static void pwm_rgb_set(float r, float g, float b)
 {
-  const uint32_t max_value = (1 << pwm_options.bits) - 1;
-  ledcWriteChannel(0, static_cast<uint32_t>(std::lround(r*max_value)));
-  ledcWriteChannel(1, static_cast<uint32_t>(std::lround(g*max_value)));
-  ledcWriteChannel(2, static_cast<uint32_t>(std::lround(b*max_value)));
+  const uint32_t full_on = 1U << pwm_options.bits;
+  const auto duty = [full_on](float level) {
+    // Core 4.0 expects 2^resolution for full duty. Keep the existing rounding.
+    const auto value = static_cast<uint32_t>(std::lround(level * (full_on - 1)));
+    return value == full_on - 1 ? full_on : value;
+  };
+  ledcWriteChannel(0, duty(r));
+  ledcWriteChannel(1, duty(g));
+  ledcWriteChannel(2, duty(b));
 }
 
 // ----------------------------------------------------------
@@ -357,50 +363,66 @@ static void start_audio()
     ESP_LOGE(BT_AV_TAG, "Classic audio startup failed: %s", esp_err_to_name(status));
 }
 
-class MyServerCallbacks: public BLEServerCallbacks
+static bool check_ble_status(const char* step, BTStatus status)
 {
-  void onConnect(BLEServer* pServer)
-  {
-    BLEDevice::startAdvertising();
+  if (status) return true;
+  log_e("%s failed: %s", step, status.toString());
+  return false;
+}
+
+static void ble_server_init(const String& dev_name)
+{
+  if (!check_ble_status("BLE.begin", BLE.begin(dev_name))) return;
+
+  auto server = BLE.createServer();
+  if (!server) {
+    log_e("BLE.createServer failed");
+    return;
   }
 
-  void onDisconnect(BLEServer* pServer)
-  {
-    BLEDevice::startAdvertising();
+  const auto add_service = [&server](const char* uuid, uint32_t handles, bool (*add_characteristics)(BLEService&)) {
+    auto service = server.createService(BLEUUID(uuid), handles);
+    if (!service) {
+      log_e("BLE createService failed for %s", uuid);
+      return false;
+    }
+    return add_characteristics(service);
+  };
+
+  if (!add_service(DEVICE_SERVICE_UUID, 32, ble_add_device_characteristics) ||
+      !add_service(FILTER_SERVICE_UUID, 64, ble_add_filter_characteristics) ||
+      !add_service(PWMCFG_SERVICE_UUID, 16, ble_add_pwmcfg_characteristics) ||
+      !add_service(RMTCFG_SERVICE_UUID, 64, ble_add_rmtcfg_characteristics))
+    return;
+
+  auto advertising = server.getAdvertising();
+  if (!advertising) {
+    log_e("BLE getAdvertising failed");
+    return;
   }
-};
 
-static void ble_server_init(const char* dev_name)
-{
-  BLEDevice::init(dev_name);
-  BLEServer* pServer = BLEDevice::createServer();
-  pServer->setCallbacks(new MyServerCallbacks);
+  BLEAdvertisementData primary;
+  primary.setFlags(BLEAdvFlag::GeneralDisc);
+  primary.setPartialServices(BLEUUID(DEVICE_SERVICE_UUID));
+  primary.setPreferredParams(0x06, 0x12);
 
-  auto d_service = pServer->createService(BLEUUID(DEVICE_SERVICE_UUID), 32);
-  ble_add_device_characteristics(d_service);
-  d_service->start();
+  BLEAdvertisementData scan_response;
+  scan_response.setName(dev_name);
 
-  auto f_service = pServer->createService(BLEUUID(FILTER_SERVICE_UUID), 64);
-  ble_add_filter_characteristics(f_service);
-  f_service->start();
+  advertising.setType(BLEAdvType::ConnectableScannable);
+  advertising.setAdvertisementData(primary);
+  advertising.setScanResponse(true);
+  if (scan_response.length() > 0)
+    advertising.setScanResponseData(scan_response);
 
-  auto pwm_service = pServer->createService(BLEUUID(PWMCFG_SERVICE_UUID), 16);
-  ble_add_pwmcfg_characteristics(pwm_service);
-  pwm_service->start();
+  server.advertiseOnDisconnect(true);
+  server.onConnect([](BLEServer&, const BLEConnInfo&) {
+    // Bluedroid advertising start waits for stack events.
+    ble_advertising_restart_requested.store(true);
+  });
 
-  auto rmt_service = pServer->createService(BLEUUID(RMTCFG_SERVICE_UUID), 64);
-  ble_add_rmtcfg_characteristics(rmt_service);
-  rmt_service->start();
-
-  BLEAdvertising* pAdvertising = BLEDevice::getAdvertising();
-  pAdvertising->addServiceUUID(DEVICE_SERVICE_UUID);
-  pAdvertising->addServiceUUID(FILTER_SERVICE_UUID);
-  pAdvertising->addServiceUUID(PWMCFG_SERVICE_UUID);
-  pAdvertising->addServiceUUID(RMTCFG_SERVICE_UUID);
-  pAdvertising->setScanResponse(true);
-  pAdvertising->setMinPreferred(0x06);
-  pAdvertising->setMaxPreferred(0x12);
-  BLEDevice::startAdvertising();
+  if (check_ble_status("BLE server.start", server.start()))
+    check_ble_status("BLE advertising start", advertising.start());
 }
 // ----------------------------------------------------------
 
@@ -424,7 +446,7 @@ void setup()
     start_audio();
   else
     ESP_LOGE(BT_AV_TAG, "Cannot allocate PCM buffer");
-  ble_server_init(device_name.c_str());
+  ble_server_init(device_name);
 }
 
 static int16_t input_buffer[2*SAMPLES_COUNT];   // 2 channels
@@ -433,6 +455,9 @@ void loop()
 {
   static AudioStream applied;
   static size_t frames = 0;
+
+  if (ble_advertising_restart_requested.exchange(false))
+    check_ble_status("BLE advertising restart", BLE.startAdvertising());
 
   const auto stream = audio_snapshot();
   if (applied.generation != stream.generation) {

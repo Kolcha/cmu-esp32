@@ -41,7 +41,7 @@ Each channel's intensity varies based on the amplitude of its respective frequen
 
 ### Core Components
 
-- **ESP32 Development Board** (any variant with sufficient GPIO pins)
+- **Original ESP32 development board** with Bluetooth Classic and Bluetooth Low Energy support
 - **RGB LED Strips** (3 strips or 1 RGB strip)
 - 3 n-channel MOSFETs to drive LED strips, for example FQP30N06L
 - Power supply appropriate for your LED strips
@@ -71,13 +71,13 @@ The device supports **three independent RGB LED strips** or channels:
 
 ## Installation
 
-Build and flash as any other Arduino project. Official [ESP32 board support package](https://docs.espressif.com/projects/arduino-esp32/en/latest/installing.html) at least version 3.3.0 is required.
+Install version **4.0.0** of the official [Arduino-ESP32 board package](https://docs.espressif.com/projects/arduino-esp32/en/latest/installing.html) and select **ESP32 Dev Module** in the Arduino IDE. When upgrading an existing installation, keep **Erase All Flash Before Sketch Upload** disabled to retain your saved settings and last Bluetooth Classic peer.
 
 ## Configuration
 
 ### BLE Configuration Interface
 
-The device exposes two BLE services for wireless configuration. Use any BLE explorer app (e.g., nRF Connect, LightBlue) to adjust the values. Changes take effect immediately. Settings are automatically saved to non-volatile storage.
+The device exposes four BLE services for wireless configuration. Use a BLE explorer such as nRF Connect or LightBlue to connect and discover the Device, Filter, PWM, and RMT services. Settings are saved to non-volatile storage. Characteristics marked `(*)` take effect after a restart.
 
 #### Device Service
 
